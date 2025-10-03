@@ -6,12 +6,57 @@ use base64::display::Base64Display;
 use cfg_if::cfg_if;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use log::{debug, trace};
+use log::{debug, error, trace};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::Sha1;
 use std::sync::Arc;
 use url::{ParseError, Url};
 use wasm_bindgen::prelude::*;
+
+cfg_if! {
+    if #[cfg(target_arch = "wasm32")] {
+        use js_sys::Function;
+        use serde_wasm_bindgen::to_value;
+    }
+}
+
+cfg_if! {
+    if #[cfg(target_arch = "wasm32")] {
+        type CacheListener = Arc<dyn Fn(&CacheDelta) + 'static>;
+    } else {
+        type CacheListener = Arc<dyn Fn(&CacheDelta) + Send + Sync + 'static>;
+    }
+}
+
+/// Represents a single configuration mutation detected during a cache refresh.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CacheChange {
+    /// The key that changed within the namespace payload.
+    pub key: String,
+    /// The value before the refresh completed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Value>,
+    /// The value after the refresh completed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<Value>,
+}
+
+/// Delta describing the complete set of mutations emitted after a refresh cycle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CacheDelta {
+    /// The namespace whose configuration changed.
+    pub namespace: String,
+    /// Collection of key level mutations (added/updated/removed values).
+    pub changes: Vec<CacheChange>,
+}
+
+impl CacheDelta {
+    /// Returns `true` when the delta does not contain any field level changes.
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -40,6 +85,7 @@ pub struct Cache {
     loading: Arc<RwLock<bool>>,
     checking_cache: Arc<RwLock<bool>>,
     memory_cache: Arc<RwLock<Option<Value>>>,
+    listeners: Arc<RwLock<Vec<CacheListener>>>,
 
     #[cfg(not(target_arch = "wasm32"))]
     file_path: std::path::PathBuf,
@@ -80,6 +126,7 @@ impl Cache {
             loading: Arc::new(RwLock::new(false)),
             checking_cache: Arc::new(RwLock::new(false)),
             memory_cache: Arc::new(RwLock::new(None)),
+            listeners: Arc::new(RwLock::new(Vec::new())),
 
             #[cfg(not(target_arch = "wasm32"))]
             file_path,
@@ -225,6 +272,8 @@ impl Cache {
     ///     *   For non-wasm32 targets, the fetched configuration is written to a local file cache
     ///         (path determined by `client_config.cache_dir` and namespace details).
     ///     *   The in-memory cache (`self.memory_cache`) is updated with the new configuration.
+    /// 6.  **Emit Delta Events**: After the cache values have been updated, a [`CacheDelta`]
+    ///     describing all detected changes is dispatched to every registered listener.
     ///
     /// To prevent multiple concurrent refresh operations for the same cache instance, this method
     /// uses an `RwLock` named `self.loading`. If another task is already refreshing this cache,
@@ -237,6 +286,11 @@ impl Cache {
             return Err(Error::AlreadyLoading);
         }
         *loading = true;
+
+        let previous_config = {
+            let guard = self.memory_cache.read().await;
+            guard.clone()
+        };
 
         trace!("Refreshing cache for namespace {}", self.namespace);
         let url = format!(
@@ -329,10 +383,14 @@ impl Cache {
             }
         };
         trace!("parsed config: {:?}", config);
+        let delta = Self::calculate_delta(&self.namespace, previous_config.as_ref(), &config);
         self.memory_cache.write().await.replace(config);
 
         trace!("Refreshed cache for namespace {}", self.namespace);
         *loading = false;
+        drop(loading);
+
+        self.notify_listeners(delta).await;
 
         Ok(())
     }
@@ -399,6 +457,114 @@ impl Cache {
     }
 }
 
+impl Cache {
+    fn calculate_delta(namespace: &str, previous: Option<&Value>, current: &Value) -> CacheDelta {
+        let mut changes = Vec::new();
+
+        let previous_map = previous
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        let current_map = current.as_object().cloned().unwrap_or_default();
+
+        for (key, value) in &current_map {
+            match previous_map.get(key) {
+                None => changes.push(CacheChange {
+                    key: key.clone(),
+                    previous: None,
+                    current: Some(value.clone()),
+                }),
+                Some(previous_value) if previous_value != value => changes.push(CacheChange {
+                    key: key.clone(),
+                    previous: Some(previous_value.clone()),
+                    current: Some(value.clone()),
+                }),
+                _ => {}
+            }
+        }
+
+        for (key, previous_value) in previous_map {
+            if !current_map.contains_key(&key) {
+                changes.push(CacheChange {
+                    key,
+                    previous: Some(previous_value),
+                    current: None,
+                });
+            }
+        }
+
+        CacheDelta {
+            namespace: namespace.to_string(),
+            changes,
+        }
+    }
+
+    async fn notify_listeners(&self, delta: CacheDelta) {
+        let listeners = self.listeners.read().await.clone();
+        if listeners.is_empty() {
+            return;
+        }
+
+        for listener in listeners {
+            listener(&delta);
+        }
+    }
+
+    async fn register_listener_internal(&self, listener: CacheListener) {
+        self.listeners.write().await.push(listener);
+    }
+}
+
+cfg_if! {
+    if #[cfg(target_arch = "wasm32")] {
+        #[wasm_bindgen]
+        impl Cache {
+            /// Registers a callback that will be invoked with the [`CacheDelta`] produced after every refresh.
+            pub async fn register_listener(&self, listener: Function) {
+                let callback = listener.clone();
+                let wrapped: CacheListener = Arc::new(move |delta: &CacheDelta| {
+                    match to_value(delta) {
+                        Ok(value) => {
+                            if let Err(err) = callback.call1(&JsValue::NULL, &value) {
+                                error!("failed to invoke cache listener: {:?}", err);
+                            }
+                        }
+                        Err(err) => {
+                            error!("failed to convert cache delta for listener: {:?}", err);
+                        }
+                    }
+                });
+                self.register_listener_internal(wrapped).await;
+            }
+        }
+    } else {
+        impl Cache {
+            /// Registers an event listener that is notified once a [`CacheDelta`] has been produced after refresh.
+            pub async fn register_listener<F>(&self, listener: F)
+            where
+                F: Fn(&CacheDelta) + Send + Sync + 'static,
+            {
+                let listener: CacheListener = Arc::new(listener);
+                self.register_listener_internal(listener).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Cache {
+    /// Injects a mock configuration for testing purposes and notifies listeners with the corresponding delta.
+    pub(crate) async fn apply_config_for_test(&self, new_config: Value) -> CacheDelta {
+        let previous = {
+            let guard = self.memory_cache.read().await;
+            guard.clone()
+        };
+        let delta = Self::calculate_delta(&self.namespace, previous.as_ref(), &new_config);
+        self.memory_cache.write().await.replace(new_config);
+        self.notify_listeners(delta.clone()).await;
+        delta
+    }
+}
+
 /// Generates a signature for Apollo API authentication using HMAC-SHA1.
 ///
 /// This function takes a timestamp, the request URL (or its path and query), and an Apollo secret key
@@ -450,6 +616,9 @@ pub(crate) fn sign(timestamp: i64, url: &str, secret: &str) -> Result<String, Er
 mod tests {
     use super::*;
     use crate::tests::setup;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn test_sign_with_path() {
@@ -466,5 +635,98 @@ mod tests {
         let secret = "df23df3f59884980844ff3dada30fa97";
         let signature = sign(1576478257344, url, secret).unwrap();
         assert_eq!(signature, "EoKyziXvKqzHgwx+ijDJwgVTDgE=");
+    }
+
+    fn test_client_config() -> ClientConfig {
+        let unique_suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        ClientConfig {
+            app_id: format!("test-app-{unique_suffix}"),
+            cluster: String::from("default"),
+            cache_dir: Some(
+                std::env::temp_dir()
+                    .join(format!("apollo-rust-client-{unique_suffix}"))
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            config_server: String::from("http://example.com"),
+            secret: None,
+            label: None,
+            ip: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delta_contains_added_updated_and_removed_keys() {
+        setup();
+        let cache = Cache::new(test_client_config(), "application");
+        cache
+            .memory_cache
+            .write()
+            .await
+            .replace(json!({"removed": "old", "updated": "before", "unchanged": 42}));
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let listener_capture = received.clone();
+        cache
+            .register_listener(move |delta| {
+                listener_capture.lock().unwrap().push(delta.clone());
+            })
+            .await;
+
+        let delta = cache
+            .apply_config_for_test(json!({
+                "added": "new value",
+                "updated": "after",
+                "unchanged": 42
+            }))
+            .await;
+
+        assert_eq!(delta.namespace, "application");
+        assert_eq!(delta.changes.len(), 3);
+        assert!(delta.changes.contains(&CacheChange {
+            key: String::from("added"),
+            previous: None,
+            current: Some(json!("new value")),
+        }));
+        assert!(delta.changes.contains(&CacheChange {
+            key: String::from("updated"),
+            previous: Some(json!("before")),
+            current: Some(json!("after")),
+        }));
+        assert!(delta.changes.contains(&CacheChange {
+            key: String::from("removed"),
+            previous: Some(json!("old")),
+            current: None,
+        }));
+
+        let stored = received.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0], delta);
+    }
+
+    #[tokio::test]
+    async fn test_listener_receives_empty_delta_for_unchanged_config() {
+        setup();
+        let cache = Cache::new(test_client_config(), "application");
+        let payload = json!({"key": "value"});
+        cache.memory_cache.write().await.replace(payload.clone());
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let listener_capture = received.clone();
+        cache
+            .register_listener(move |delta| {
+                listener_capture.lock().unwrap().push(delta.clone());
+            })
+            .await;
+
+        let delta = cache.apply_config_for_test(payload).await;
+        assert!(delta.is_empty());
+
+        let stored = received.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].is_empty());
     }
 }
