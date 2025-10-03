@@ -1,7 +1,126 @@
+//! # Apollo Rust Client
+//!
 //! The `apollo-client` crate provides a client for interacting with an Apollo configuration service.
 //! This client is responsible for managing configurations for different namespaces, caching them locally,
 //! and keeping them refreshed periodically. It also supports different behavior for wasm32 and non-wasm32 targets,
 //! allowing it to be used in various environments.
+//!
+//! ## Event Notification System
+//!
+//! This crate includes a comprehensive event notification mechanism that allows you to register listeners
+//! that will be called whenever configuration changes are detected. The system calculates deltas between
+//! old and new configurations and provides detailed information about what changed.
+//!
+//! ### Features
+//!
+//! - **Real-time Change Detection**: Automatically detects when configuration values are added, modified, or deleted
+//! - **Delta Calculation**: Provides detailed information about what changed, including old and new values
+//! - **Multiple Listeners**: Support for registering multiple event listeners per cache
+//! - **Cross-platform**: Works on both native Rust and WebAssembly targets
+//! - **Async Support**: All event listeners are asynchronous and non-blocking
+//!
+//! ### Usage Examples
+//!
+//! #### Native Rust
+//!
+//! ```rust,no_run
+//! use apollo_rust_client::{Client, ChangeType, EventListener, EventListenerFuture};
+//! use apollo_rust_client::client_config::ClientConfig;
+//! use std::sync::Arc;
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! // Create client configuration
+//! let config = ClientConfig {
+//!     app_id: "my-app".to_string(),
+//!     cluster: "default".to_string(),
+//!     config_server: "http://localhost:8080".to_string(),
+//!     label: None,
+//!     secret: None,
+//!     cache_dir: Some("/tmp/apollo".to_string()),
+//!     ip: None,
+//! };
+//!
+//! // Create client and get cache for a namespace
+//! let client = Client::new(config);
+//! let cache = client.namespace("application").await;
+//!
+//! // Register an event listener
+//! let listener: EventListener = Box::new(|delta| {
+//!     Box::pin(async move {
+//!         println!("Configuration changed in namespace: {}", delta.namespace);
+//!         for change in delta.changes {
+//!             match change.change_type {
+//!                 ChangeType::Added => {
+//!                     println!("Added key '{}' with value: {:?}", change.key, change.new_value);
+//!                 }
+//!                 ChangeType::Modified => {
+//!                     println!("Modified key '{}': {:?} -> {:?}", 
+//!                         change.key, change.old_value, change.new_value);
+//!                 }
+//!                 ChangeType::Deleted => {
+//!                     println!("Deleted key '{}' (was: {:?})", change.key, change.old_value);
+//!                 }
+//!             }
+//!         }
+//!     }) as EventListenerFuture
+//! });
+//!
+//! cache.add_event_listener(listener).await;
+//!
+//! // Start the client to begin receiving updates
+//! let mut client = client;
+//! client.start().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! #### WebAssembly (JavaScript)
+//!
+//! ```javascript
+//! import { Client, ClientConfig } from 'apollo-rust-client';
+//!
+//! // Create client configuration
+//! const config = new ClientConfig("my-app", "http://localhost:8080", "default");
+//! const client = new Client(config);
+//!
+//! // Get cache for a namespace
+//! const cache = await client.namespace("application");
+//!
+//! // Register an event listener
+//! cache.addEventListener(function(delta) {
+//!     console.log("Configuration changed in namespace:", delta.namespace);
+//!     delta.changes.forEach(function(change) {
+//!         switch(change.changeType) {
+//!             case 'added':
+//!                 console.log(`Added key '${change.key}' with value:`, change.newValue);
+//!                 break;
+//!             case 'modified':
+//!                 console.log(`Modified key '${change.key}':`, change.oldValue, '->', change.newValue);
+//!                 break;
+//!             case 'deleted':
+//!                 console.log(`Deleted key '${change.key}' (was:`, change.oldValue, ')');
+//!                 break;
+//!         }
+//!     });
+//! });
+//!
+//! // Start the client to begin receiving updates
+//! await client.start();
+//! ```
+//!
+//! ## Configuration Change Types
+//!
+//! The event system recognizes three types of configuration changes:
+//!
+//! - **Added**: A new configuration key was added
+//! - **Modified**: An existing configuration key's value was changed
+//! - **Deleted**: A configuration key was removed
+//!
+//! ## Thread Safety
+//!
+//! All components are designed to be thread-safe and can be safely shared across multiple threads
+//! using `Arc` (Atomically Reference Counted) smart pointers. Event listeners are executed
+//! asynchronously and do not block the main refresh cycle.
 
 use async_std::sync::RwLock;
 use cache::Cache;
@@ -20,6 +139,15 @@ cfg_if::cfg_if! {
 
 pub mod cache;
 pub mod client_config;
+
+// Re-export important types for easier access
+pub use cache::{ChangeType, ConfigChange, ConfigDelta};
+
+cfg_if::cfg_if! {
+    if #[cfg(not(target_arch = "wasm32"))] {
+        pub use cache::{EventListener, EventListenerFuture};
+    }
+}
 
 /// Different types of errors that can occur when using the client.
 #[derive(Debug, thiserror::Error)]

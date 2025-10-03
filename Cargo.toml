@@ -1,9 +1,7 @@
-cargo-features = ["edition2024"]
-
 [package]
 name = "apollo-rust-client"
 version = "0.3.2"
-edition = "2024"
+edition = "2021"
 license = "Apache-2.0"
 description = "A Rust client for Apollo configuration center"
 authors = ["Qian Qiao <qian.qiao@pm.me>"]
@@ -32,6 +30,7 @@ url = "2.5.4"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1.7"
 chrono = { version = "0.4.41", features = ["wasmbind"] }
+js-sys = "0.3.70"
 wasm-bindgen-test = "0.3.50"
 wasm-logger = "0.2.0"
 
