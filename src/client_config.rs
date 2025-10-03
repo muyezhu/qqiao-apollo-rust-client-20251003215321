@@ -12,7 +12,7 @@ pub enum Error {
 /// Configuration for the Apollo client.
 ///
 /// This struct holds the necessary information to connect to an Apollo Configuration center.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 #[wasm_bindgen(getter_with_clone)]
 pub struct ClientConfig {
     /// The unique identifier for your application.

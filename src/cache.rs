@@ -10,8 +10,50 @@ use log::{debug, trace};
 use serde_json::Value;
 use sha1::Sha1;
 use std::sync::Arc;
+use serde::{Deserialize, Serialize};
 use url::{ParseError, Url};
 use wasm_bindgen::prelude::*;
+use std::collections::HashMap;
+
+/// Represents a single change in configuration.
+#[wasm_bindgen]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigChange {
+    key: String,
+    old_value: Option<String>,
+    new_value: Option<String>,
+}
+
+#[wasm_bindgen]
+impl ConfigChange {
+    /// Returns the key of the configuration that changed.
+    #[wasm_bindgen(getter)]
+    pub fn key(&self) -> String {
+        self.key.clone()
+    }
+
+    /// Returns the old value of the configuration.
+    #[wasm_bindgen(getter)]
+    pub fn old_value(&self) -> Option<String> {
+        self.old_value.clone()
+    }
+
+    /// Returns the new value of the configuration.
+    #[wasm_bindgen(getter)]
+    pub fn new_value(&self) -> Option<String> {
+        self.new_value.clone()
+    }
+}
+
+cfg_if! {
+    if #[cfg(target_arch = "wasm32")] {
+        /// Type alias for the event listener function in a WebAssembly environment.
+        pub type Listener = js_sys::Function;
+    } else {
+        /// Type alias for the event listener closure in a native environment.
+        pub type Listener = Box<dyn Fn(&[ConfigChange]) + Send + Sync>;
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -40,6 +82,9 @@ pub struct Cache {
     loading: Arc<RwLock<bool>>,
     checking_cache: Arc<RwLock<bool>>,
     memory_cache: Arc<RwLock<Option<Value>>>,
+    #[wasm_bindgen(skip)]
+    listeners: Arc<RwLock<HashMap<u32, Listener>>>,
+    listener_id_counter: Arc<RwLock<u32>>,
 
     #[cfg(not(target_arch = "wasm32"))]
     file_path: std::path::PathBuf,
@@ -80,6 +125,8 @@ impl Cache {
             loading: Arc::new(RwLock::new(false)),
             checking_cache: Arc::new(RwLock::new(false)),
             memory_cache: Arc::new(RwLock::new(None)),
+            listeners: Arc::new(RwLock::new(HashMap::new())),
+            listener_id_counter: Arc::new(RwLock::new(0)),
 
             #[cfg(not(target_arch = "wasm32"))]
             file_path,
@@ -320,7 +367,7 @@ impl Cache {
             }
         }
 
-        let config: Value = match serde_json::from_str(&body) {
+    let new_config: Value = match serde_json::from_str(&body) {
             Ok(c) => c,
             Err(e) => {
                 *loading = false;
@@ -328,14 +375,107 @@ impl Cache {
                 return Err(Error::Serde(e));
             }
         };
-        trace!("parsed config: {:?}", config);
-        self.memory_cache.write().await.replace(config);
+    trace!("parsed config: {:?}", new_config);
+
+    let changes = {
+        let old_config_opt = self.memory_cache.read().await;
+        compute_delta(
+            old_config_opt.as_ref().unwrap_or(&Value::Null),
+            &new_config,
+        )
+    };
+
+    if !changes.is_empty() {
+        let listeners = self.listeners.read().await;
+        for listener in listeners.values() {
+            cfg_if! {
+                if #[cfg(target_arch = "wasm32")] {
+                    use wasm_bindgen::JsValue;
+                    let changes_js = match JsValue::from_serde(&changes) {
+                        Ok(js_val) => js_val,
+                        Err(e) => {
+                            log::error!("Failed to serialize changes to JsValue: {}", e);
+                            continue;
+                        }
+                    };
+                    if let Err(e) = listener.call1(&JsValue::NULL, &changes_js) {
+                        log::error!("Failed to call listener: {:?}", e);
+                    }
+                } else {
+                    listener(&changes);
+                }
+            }
+        }
+    }
+
+    self.memory_cache.write().await.replace(new_config);
 
         trace!("Refreshed cache for namespace {}", self.namespace);
         *loading = false;
 
         Ok(())
     }
+
+    /// Adds an event listener to the cache.
+    ///
+    /// # Arguments
+    ///
+    /// * `listener` - The listener closure to add.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the newly added listener.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn add_listener(&self, listener: Listener) -> u32 {
+        let mut counter = self.listener_id_counter.write().await;
+        let id = *counter;
+        *counter += 1;
+        self.listeners.write().await.insert(id, listener);
+        id
+    }
+
+    /// Removes an event listener from the cache.
+    ///
+    /// # Arguments
+    ///
+    /// * `listener_id` - The ID of the listener to remove.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn remove_listener(&self, listener_id: u32) {
+        self.listeners.write().await.remove(&listener_id);
+    }
+}
+
+/// Computes the delta between two configurations.
+pub(crate) fn compute_delta(old_config: &Value, new_config: &Value) -> Vec<ConfigChange> {
+    let mut changes = Vec::new();
+
+    let empty_map_for_old = serde_json::Map::new();
+    let empty_map_for_new = serde_json::Map::new();
+
+    let old_map = old_config.as_object().unwrap_or(&empty_map_for_old);
+    let new_map = new_config.as_object().unwrap_or(&empty_map_for_new);
+
+    let mut all_keys: std::collections::HashSet<_> = old_map.keys().collect();
+    all_keys.extend(new_map.keys());
+
+    for key in all_keys {
+        let old_value = old_map
+            .get(key)
+            .and_then(|v| v.as_str().map(String::from));
+        let new_value = new_map
+            .get(key)
+            .and_then(|v| v.as_str().map(String::from));
+
+        if old_value != new_value {
+            changes.push(ConfigChange {
+                key: key.clone(),
+                old_value,
+                new_value,
+            });
+        }
+    }
+
+    changes
 }
 
 #[wasm_bindgen]
@@ -399,6 +539,41 @@ impl Cache {
     }
 }
 
+cfg_if! {
+    if #[cfg(target_arch = "wasm32")] {
+        #[wasm_bindgen]
+        impl Cache {
+            /// Adds an event listener to the cache.
+            ///
+            /// # Arguments
+            ///
+            /// * `listener` - The listener function to add.
+            ///
+            /// # Returns
+            ///
+            /// The ID of the newly added listener.
+            #[wasm_bindgen(js_name = addListener)]
+            pub async fn add_listener_wasm(&self, listener: Listener) -> u32 {
+                let mut counter = self.listener_id_counter.write().await;
+                let id = *counter;
+                *counter += 1;
+                self.listeners.write().await.insert(id, listener);
+                id
+            }
+
+            /// Removes an event listener from the cache.
+            ///
+            /// # Arguments
+            ///
+            /// * `listener_id` - The ID of the listener to remove.
+            #[wasm_bindgen(js_name = removeListener)]
+            pub async fn remove_listener_wasm(&self, listener_id: u32) {
+                self.listeners.write().await.remove(&listener_id);
+            }
+        }
+    }
+}
+
 /// Generates a signature for Apollo API authentication using HMAC-SHA1.
 ///
 /// This function takes a timestamp, the request URL (or its path and query), and an Apollo secret key
@@ -450,6 +625,9 @@ pub(crate) fn sign(timestamp: i64, url: &str, secret: &str) -> Result<String, Er
 mod tests {
     use super::*;
     use crate::tests::setup;
+    use std::sync::Mutex;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn test_sign_with_path() {
@@ -466,5 +644,118 @@ mod tests {
         let secret = "df23df3f59884980844ff3dada30fa97";
         let signature = sign(1576478257344, url, secret).unwrap();
         assert_eq!(signature, "EoKyziXvKqzHgwx+ijDJwgVTDgE=");
+    }
+
+    #[tokio::test]
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn test_event_notification() {
+        setup();
+
+        let server = MockServer::start().await;
+        server.reset().await;
+        let client_config = ClientConfig {
+            config_server: server.uri(),
+            app_id: "test_app".to_string(),
+            cluster: "default".to_string(),
+            cache_dir: Some("/tmp/apollo-test".to_string()),
+            ..Default::default()
+        };
+
+        let cache = Cache::new(client_config.clone(), "application");
+        let changes_received = Arc::new(Mutex::new(Vec::new()));
+        let changes_clone = changes_received.clone();
+
+        cache
+            .add_listener(Box::new(move |changes| {
+                let mut guard = changes_clone.lock().unwrap();
+                guard.append(&mut changes.to_vec());
+            }))
+            .await;
+
+        let initial_config = serde_json::json!({
+            "key1": "value1",
+            "key2": "value2"
+        });
+        Mock::given(method("GET"))
+            .and(path("/configfiles/json/test_app/default/application"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&initial_config))
+            .mount(&server)
+            .await;
+
+        cache.refresh().await.unwrap();
+
+        {
+            let changes = changes_received.lock().unwrap();
+            assert_eq!(changes.len(), 2);
+            assert!(changes.contains(&ConfigChange {
+                key: "key1".to_string(),
+                old_value: None,
+                new_value: Some("value1".to_string()),
+            }));
+            assert!(changes.contains(&ConfigChange {
+                key: "key2".to_string(),
+                old_value: None,
+                new_value: Some("value2".to_string()),
+            }));
+        }
+
+        let updated_config = serde_json::json!({
+            "key1": "value1_updated",
+            "key3": "value3"
+        });
+
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/configfiles/json/test_app/default/application"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&updated_config))
+            .mount(&server)
+            .await;
+
+        cache.refresh().await.unwrap();
+
+        let changes = changes_received.lock().unwrap();
+        assert_eq!(changes.len(), 5);
+        assert!(changes.contains(&ConfigChange {
+            key: "key1".to_string(),
+            old_value: Some("value1".to_string()),
+            new_value: Some("value1_updated".to_string()),
+        }));
+        assert!(changes.contains(&ConfigChange {
+            key: "key2".to_string(),
+            old_value: Some("value2".to_string()),
+            new_value: None,
+        }));
+        assert!(changes.contains(&ConfigChange {
+            key: "key3".to_string(),
+            old_value: None,
+            new_value: Some("value3".to_string()),
+        }));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn test_compute_delta_wasm() {
+        setup();
+        let old_config = serde_json::json!({ "a": "1", "b": "2" });
+        let new_config = serde_json::json!({ "b": "2_new", "c": "3" });
+
+        let changes = compute_delta(&old_config, &new_config);
+
+        assert_eq!(changes.len(), 3);
+        assert!(changes.contains(&ConfigChange {
+            key: "a".to_string(),
+            old_value: Some("1".to_string()),
+            new_value: None,
+        }));
+        assert!(changes.contains(&ConfigChange {
+            key: "b".to_string(),
+            old_value: Some("2".to_string()),
+            new_value: Some("2_new".to_string()),
+        }));
+        assert!(changes.contains(&ConfigChange {
+            key: "c".to_string(),
+            old_value: None,
+            new_value: Some("3".to_string()),
+        }));
     }
 }
