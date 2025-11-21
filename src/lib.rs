@@ -1,7 +1,54 @@
+//! # Apollo Rust Client
+//!
 //! The `apollo-client` crate provides a client for interacting with an Apollo configuration service.
 //! This client is responsible for managing configurations for different namespaces, caching them locally,
 //! and keeping them refreshed periodically. It also supports different behavior for wasm32 and non-wasm32 targets,
 //! allowing it to be used in various environments.
+//!
+//! ## Event Notification System
+//!
+//! This crate includes a comprehensive event notification mechanism that allows you to register listeners
+//! that will be called whenever configuration changes are detected. The system calculates deltas between
+//! old and new configurations and provides detailed information about what changed.
+//!
+//! ### Features
+//!
+//! - **Real-time Change Detection**: Automatically detects when configuration values are added, modified, or deleted
+//! - **Delta Calculation**: Provides detailed information about what changed, including old and new values
+//! - **Multiple Listeners**: Support for registering multiple event listeners per cache
+//! - **Cross-platform**: Works on both native Rust and WebAssembly targets
+//! - **Thread-Safe**: All components use Arc and RwLock for safe concurrent access
+//!
+//! ### Native Rust Example
+//!
+//! ```rust,no_run
+//! use apollo_rust_client::{Client, cache::{ChangeType, Listener}};
+//! use apollo_rust_client::client_config::ClientConfig;
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = ClientConfig {
+//!     app_id: "my-app".to_string(),
+//!     cluster: "default".to_string(),
+//!     config_server: "http://localhost:8080".to_string(),
+//!     ..Default::default()
+//! };
+//!
+//! let client = Client::new(config);
+//! let cache = client.namespace("application").await;
+//!
+//! // Register an event listener
+//! let listener_id = cache.add_listener(Box::new(|changes| {
+//!     for change in changes {
+//!         match change.change_type() {
+//!             ChangeType::Added => println!("Added: {}", change.key()),
+//!             ChangeType::Modified => println!("Modified: {}", change.key()),
+//!             ChangeType::Deleted => println!("Deleted: {}", change.key()),
+//!         }
+//!     }
+//! })).await;
+//! # Ok(())
+//! # }
+//! ```
 
 use async_std::sync::RwLock;
 use cache::Cache;
